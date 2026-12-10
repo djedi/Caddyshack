@@ -1,0 +1,154 @@
+{
+  admin 0.0.0.0:2019 {
+    origins *
+  }
+  grace_period 10s
+  on_demand_tls {
+    ask http://app:8080/tls/ask
+  }
+}
+
+(proxy_headers) {
+  header {
+    X-Proxied-By "Caddy"
+  }
+}
+
+(dns_cf) {
+  tls {
+    dns cloudflare {env.CLOUDFLARE_API_TOKEN}
+  }
+}
+
+# Standard reverse proxy with security headers
+dashboard.example.com {
+  import dns_cf
+  import proxy_headers
+  header {
+    Strict-Transport-Security "max-age=31536000; includeSubDomains"
+    X-Content-Type-Options "nosniff"
+    Referrer-Policy "no-referrer"
+    X-Frame-Options "DENY"
+  }
+  reverse_proxy 172.24.0.1:19119
+}
+
+# LAN-only Docker service
+admin.example.com {
+  import dns_cf
+  import proxy_headers
+  @outside not remote_ip 192.168.1.0/24
+  respond @outside "Forbidden" 403
+  request_body {
+    max_size 512MB
+  }
+  reverse_proxy admin-app:3000
+}
+
+# Static site with compression
+blog.example.com {
+  import dns_cf
+  root * /srv/blog
+  encode zstd gzip
+  header X-Robots-Tag "noindex, nofollow"
+  file_server
+}
+
+# Wildcard block with nested host matchers
+*.example.com {
+  import dns_cf
+
+  @mail host mail.example.com webmail.example.com
+  handle @mail {
+    import proxy_headers
+    reverse_proxy mailserver:8080
+  }
+
+  @docs host docs.example.com
+  handle @docs {
+    root * /srv/docs
+    encode zstd gzip
+    header Cache-Control "no-cache"
+    file_server
+  }
+
+  @old host old.example.com
+  handle @old {
+    redir https://new.example.com{uri} 308
+  }
+
+  @api host api.example.com
+  handle @api {
+    import proxy_headers
+    header {
+      Strict-Transport-Security "max-age=31536000"
+      -Server
+    }
+    encode zstd gzip
+    reverse_proxy api:8080
+  }
+
+  handle {
+    reverse_proxy 192.168.1.10
+  }
+}
+
+# HTTPS upstream with tls_insecure_skip_verify and custom headers
+router.example.com {
+  import dns_cf
+  import proxy_headers
+  reverse_proxy https://192.168.1.1:8443 {
+    transport http {
+      tls_insecure_skip_verify
+    }
+    header_up Host 192.168.1.1:8443
+  }
+}
+
+# Multi-host site with static + media + proxy
+shop.example.org www.shop.example.org {
+  import proxy_headers
+  handle_path /static/* {
+    root * /srv/shop/static
+    file_server
+  }
+  handle_path /media/* {
+    root * /srv/shop/media
+    file_server
+  }
+  reverse_proxy 192.168.1.20:8000
+}
+
+# SPA with basic_auth and public API path
+metrics.example.com {
+  import dns_cf
+  import proxy_headers
+
+  handle /api/* {
+    reverse_proxy 192.168.1.20:8401
+  }
+
+  handle {
+    root * /srv/metrics
+    basic_auth {
+      admin $2a$14$000000000000000000000u0000000000000000000000000000000
+    }
+    try_files {path} /index.html
+    file_server
+  }
+}
+
+# Permanent redirect
+www.example.com {
+  redir https://example.com{uri} permanent
+}
+
+# On-demand TLS catch-all
+https:// {
+  tls {
+    on_demand
+  }
+  import proxy_headers
+  encode zstd gzip
+  reverse_proxy app:8080
+}

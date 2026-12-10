@@ -1,0 +1,30 @@
+services:
+  caddyshack:
+    build: .
+    image: ghcr.io/djedi/caddyshack:latest
+    container_name: caddyshack
+    restart: unless-stopped
+    env_file: .env
+    environment:
+      - CADDY_ADMIN_URL=${CADDY_ADMIN_URL:-http://caddy:2019}
+      - CADDY_TLS_ADDR=${CADDY_TLS_ADDR:-caddy:443}
+      - CADDYFILE_PATH=/etc/caddy/Caddyfile
+      - RP_ORIGIN=${RP_ORIGIN:-http://localhost:8080}
+      - RP_ID=${RP_ID:-localhost}
+      - EXPECTED_IPS=${EXPECTED_IPS:-}
+      - DOCKER_NETWORK=${DOCKER_NETWORK:-caddy_default}
+      - CADDY_CONTAINER=${CADDY_CONTAINER:-caddy}
+    volumes:
+      - ${CADDYFILE_HOST_PATH:-../caddy/Caddyfile}:/etc/caddy/Caddyfile
+      - data:/data
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+    networks:
+      - caddy
+
+networks:
+  caddy:
+    name: ${DOCKER_NETWORK:-caddy_default}
+    external: true
+
+volumes:
+  data:
