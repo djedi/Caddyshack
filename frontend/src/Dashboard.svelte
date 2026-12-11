@@ -8,6 +8,7 @@
     Layers, Globe, CircleCheck, CircleX, ShieldAlert, Server, Lock, Search,
     RefreshCw, Plus, Pencil, Trash2, X, ExternalLink, CircleAlert, LoaderCircle,
     Shield, KeyRound, FolderOpen, CornerUpRight, Sparkles, BellOff, ScrollText,
+    PauseCircle, PlayCircle, Activity,
   } from '@lucide/svelte';
 
   // onchanged(): called after a site is added, edited or removed.
@@ -83,6 +84,48 @@
   const mutedSet = $derived(new Set((data?.muted ?? []).map((m) => m.host.toLowerCase())));
   const isMuted = (s) => s.hosts.some((h) => mutedSet.has(h.toLowerCase()));
   const hasBadge = (s, b) => (s.badges ?? []).includes(b);
+  const siteTraffic = (s) => {
+    const tr = data?.traffic;
+    if (!tr) return null;
+    let requests = 0, errors_4xx = 0, errors_5xx = 0;
+    for (const h of s.hosts) {
+      const t = tr[h.toLowerCase()];
+      if (t) { requests += t.requests; errors_4xx += t.errors_4xx; errors_5xx += t.errors_5xx; }
+    }
+    return requests > 0 ? { requests, errors_4xx, errors_5xx } : null;
+  };
+  let toggling = $state('');
+
+  async function disableSite(s) {
+    const host = s.hosts[0];
+    if (!confirm(`Disable ${s.hosts.join(', ')}? Its block will be commented out in the Caddyfile and can be re-enabled anytime.`)) return;
+    toggling = host;
+    try {
+      await api('/caddy/sites/disable', { method: 'POST', body: { host } });
+      notice = { ok: true, text: `Disabled ${s.hosts.join(', ')}. Caddy is reloading…` };
+      onchanged?.();
+      sleep(3000).then(() => load({ quiet: true }));
+    } catch (e) {
+      notice = { ok: false, text: e.message };
+    } finally {
+      toggling = '';
+    }
+  }
+
+  async function enableSite(d) {
+    const host = d.hosts[0];
+    toggling = host;
+    try {
+      await api('/caddy/sites/enable', { method: 'POST', body: { host } });
+      notice = { ok: true, text: `Re-enabled ${d.hosts.join(', ')}. Caddy is reloading…` };
+      onchanged?.();
+      sleep(3000).then(() => load({ quiet: true }));
+    } catch (e) {
+      notice = { ok: false, text: e.message };
+    } finally {
+      toggling = '';
+    }
+  }
 
   function sparkPoints(buckets) {
     const vals = buckets.map((b) => b.avg_ms).filter((v) => v != null);
@@ -265,6 +308,11 @@
                 {#if hasBadge(s, 'static')}<span class="pill" title="Static file server"><FolderOpen size={10} /> Static</span>{/if}
                 {#if hasBadge(s, 'redirect')}<span class="pill" title="HTTP redirect"><CornerUpRight size={10} /> Redirect</span>{/if}
                 {#if isMuted(s)}<span class="pill" title="Alerts muted for this site"><BellOff size={10} /> Muted</span>{/if}
+                {#if siteTraffic(s)}
+                  {@const tr = siteTraffic(s)}
+                  <span class="pill mono" title={`${tr.requests} requests (${tr.errors_4xx} 4xx, ${tr.errors_5xx} 5xx) in recent logs`}><Activity size={10} /> {tr.requests}</span>
+                  {#if tr.errors_5xx > 0}<span class="pill bad mono">{tr.errors_5xx} 5xx</span>{/if}
+                {/if}
                 <span class="muted small">{s.server}</span>
               </div>
             </td>
@@ -316,6 +364,7 @@
                   <button class="ghost small-btn icon-only" title={`View Caddy logs for ${s.hosts[0]}`} aria-label="Logs" onclick={() => onopenlogs(s.hosts[0])}><ScrollText size={13} /></button>
                 {/if}
                 <button class="ghost small-btn" disabled={!!s.remove_blocked || pending.has(siteKey(s))} title={s.remove_blocked ?? 'Edit the site block'} onclick={() => (editing = s)}><Pencil size={13} /> Edit</button>
+                <button class="ghost small-btn icon-only" disabled={!!s.remove_blocked || pending.has(siteKey(s)) || toggling === s.hosts[0]} title={s.remove_blocked ?? 'Disable (comment out) site'} aria-label="Disable" onclick={() => disableSite(s)}><PauseCircle size={13} /></button>
                 <button class="danger small-btn icon-only" disabled={!!s.remove_blocked || pending.has(siteKey(s))} title={s.remove_blocked ?? 'Remove from the Caddyfile'} aria-label="Remove" onclick={() => (removing = s)}><Trash2 size={13} /></button>
               </div>
             </td>
@@ -326,6 +375,23 @@
       </tbody>
     </table>
   </div>
+
+  {#if (data.disabled_sites ?? []).length > 0}
+    <h3 class="eyebrow" style="margin-top:22px"><PauseCircle size={13} /> Disabled sites ({data.disabled_sites.length})</h3>
+    <div class="panel disabled-list">
+      {#each data.disabled_sites as d (d.hosts.join(','))}
+        <div class="dis-row">
+          <div>
+            <b class="mono">{d.hosts.join(', ')}</b>
+            <span class="pill">Disabled</span>
+          </div>
+          <button class="ghost small-btn" disabled={toggling === d.hosts[0]} onclick={() => enableSite(d)}>
+            <PlayCircle size={13} /> {toggling === d.hosts[0] ? 'Enabling…' : 'Enable'}
+          </button>
+        </div>
+      {/each}
+    </div>
+  {/if}
 {/if}
 
 {#if removing}
@@ -392,4 +458,8 @@
   .bar.part { background: var(--warn); opacity: .95; }
   .bar.down { background: var(--bad); opacity: .95; }
   .spark { display: block; opacity: .85; }
+  .disabled-list { padding: 0; overflow: hidden; }
+  .dis-row { display: flex; justify-content: space-between; align-items: center; gap: 12px; padding: 12px 16px; border-bottom: 1px solid var(--border); opacity: .85; }
+  .dis-row:last-child { border-bottom: 0; }
+  .dis-row > div { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 </style>

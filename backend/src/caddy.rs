@@ -503,12 +503,17 @@ pub async fn overview(State(state): State<AppState>, _auth: AuthUser) -> AppResu
 
     let history = state.db.upstream_history(24, 24).unwrap_or_default();
     let muted = state.db.list_muted_sites().unwrap_or_default();
-    let containers = state.health.read().await.containers.clone();
+    let disabled_sites = caddyfile.as_deref().map(caddyfile::list_disabled).unwrap_or_default();
+    let snap = state.health.read().await;
+    let containers = snap.containers.clone();
+    let traffic = snap.traffic.clone();
+    drop(snap);
     Ok(Json(json!({
         "admin": { "url": state.cfg.caddy_admin, "listen": config["admin"]["listen"], "origins": config["admin"]["origins"] },
         "apps": config["apps"].as_object().map(|o| o.keys().cloned().collect::<Vec<_>>()).unwrap_or_default(),
         "servers": servers,
         "sites": sites,
+        "disabled_sites": disabled_sites,
         "tls_policies": policies,
         "logging": config["logging"]["logs"].as_object().map(|o| o.keys().cloned().collect::<Vec<_>>()).unwrap_or_default(),
         "caddyfile_available": state.cfg.caddyfile.is_some(),
@@ -517,6 +522,7 @@ pub async fn overview(State(state): State<AppState>, _auth: AuthUser) -> AppResu
         "history": history,
         "muted": muted,
         "containers": containers,
+        "traffic": traffic,
     })))
 }
 
@@ -862,6 +868,102 @@ pub async fn edit_site(State(state): State<AppState>, auth: AuthUser, Json(req):
     state.db.add_change(&auth.user.email, "edit", &summary, &content)?;
     tracing::info!("{} edited {summary} in the Caddyfile", auth.user.email);
     Ok(Json(json!({ "ok": true, "hosts": t.hosts, "reloading": true })))
+}
+
+#[derive(Deserialize)]
+pub struct HostReq {
+    host: String,
+}
+
+pub async fn disable_site(State(state): State<AppState>, auth: AuthUser, Json(req): Json<HostReq>) -> AppResult<Json<Value>> {
+    let guard = state.edit_lock.clone().lock_owned().await;
+    let path = caddyfile_path(&state)?;
+    let content = tokio::fs::read_to_string(&path).await?;
+    let t = check_removable(&state, &content, &req.host).map_err(AppError::BadRequest)?;
+    let new = caddyfile::disable_block(&content, &t).map_err(AppError::BadRequest)?;
+    apply_caddyfile(&state, guard, &path, &content, &new).await?;
+    let summary = t.hosts.join(", ");
+    state.db.add_change(&auth.user.email, "disable", &summary, &content)?;
+    tracing::info!("{} disabled {summary} in the Caddyfile", auth.user.email);
+    Ok(Json(json!({ "ok": true, "hosts": t.hosts, "reloading": true })))
+}
+
+pub async fn enable_site(State(state): State<AppState>, auth: AuthUser, Json(req): Json<HostReq>) -> AppResult<Json<Value>> {
+    let guard = state.edit_lock.clone().lock_owned().await;
+    let path = caddyfile_path(&state)?;
+    let content = tokio::fs::read_to_string(&path).await?;
+    let new = caddyfile::enable_site(&content, &req.host).map_err(AppError::BadRequest)?;
+    apply_caddyfile(&state, guard, &path, &content, &new).await?;
+    state.db.add_change(&auth.user.email, "enable", &req.host, &content)?;
+    tracing::info!("{} enabled {} in the Caddyfile", auth.user.email, req.host);
+    Ok(Json(json!({ "ok": true, "host": req.host, "reloading": true })))
+}
+
+pub async fn globals_and_snippets(State(state): State<AppState>, _auth: AuthUser) -> AppResult<Json<Value>> {
+    let path = caddyfile_path(&state)?;
+    let content = tokio::fs::read_to_string(&path).await?;
+    let globals = caddyfile::get_globals(&content).map(|(_, b)| b).unwrap_or_default();
+    let snippets: Vec<Value> = caddyfile::snippet_bodies(&content)
+        .into_iter()
+        .map(|(name, body)| json!({ "name": name, "body": body }))
+        .collect();
+    Ok(Json(json!({
+        "globals": globals,
+        "snippets": snippets,
+        "file_hash": content_hash(&content),
+    })))
+}
+
+#[derive(Deserialize)]
+pub struct SaveGlobalsReq {
+    body: String,
+    file_hash: String,
+}
+
+pub async fn save_globals(State(state): State<AppState>, auth: AuthUser, Json(req): Json<SaveGlobalsReq>) -> AppResult<Json<Value>> {
+    let guard = state.edit_lock.clone().lock_owned().await;
+    let path = caddyfile_path(&state)?;
+    let content = tokio::fs::read_to_string(&path).await?;
+    if content_hash(&content) != req.file_hash {
+        return Err(AppError::BadRequest("The Caddyfile changed since you opened this; reload and try again".into()));
+    }
+    let new = caddyfile::save_globals(&content, &req.body).map_err(AppError::BadRequest)?;
+    apply_caddyfile(&state, guard, &path, &content, &new).await?;
+    state.db.add_change(&auth.user.email, "edit", "global options", &content)?;
+    tracing::info!("{} updated global options", auth.user.email);
+    Ok(Json(json!({ "ok": true, "reloading": true })))
+}
+
+#[derive(Deserialize)]
+pub struct SaveSnippetReq {
+    name: String,
+    body: String,
+    file_hash: String,
+}
+
+pub async fn save_snippet(State(state): State<AppState>, auth: AuthUser, Json(req): Json<SaveSnippetReq>) -> AppResult<Json<Value>> {
+    let guard = state.edit_lock.clone().lock_owned().await;
+    let path = caddyfile_path(&state)?;
+    let content = tokio::fs::read_to_string(&path).await?;
+    if content_hash(&content) != req.file_hash {
+        return Err(AppError::BadRequest("The Caddyfile changed since you opened this; reload and try again".into()));
+    }
+    let new = caddyfile::save_snippet(&content, &req.name, &req.body).map_err(AppError::BadRequest)?;
+    apply_caddyfile(&state, guard, &path, &content, &new).await?;
+    state.db.add_change(&auth.user.email, "edit", &format!("snippet ({})", req.name.trim()), &content)?;
+    tracing::info!("{} saved snippet ({})", auth.user.email, req.name.trim());
+    Ok(Json(json!({ "ok": true, "reloading": true })))
+}
+
+pub async fn delete_snippet(State(state): State<AppState>, auth: AuthUser, Path(name): Path<String>) -> AppResult<Json<Value>> {
+    let guard = state.edit_lock.clone().lock_owned().await;
+    let path = caddyfile_path(&state)?;
+    let content = tokio::fs::read_to_string(&path).await?;
+    let new = caddyfile::delete_snippet(&content, &name).map_err(AppError::BadRequest)?;
+    apply_caddyfile(&state, guard, &path, &content, &new).await?;
+    state.db.add_change(&auth.user.email, "remove", &format!("snippet ({name})"), &content)?;
+    tracing::info!("{} deleted snippet ({name})", auth.user.email);
+    Ok(Json(json!({ "ok": true, "reloading": true })))
 }
 
 #[cfg(test)]

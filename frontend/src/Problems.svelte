@@ -40,6 +40,7 @@
   let confirmDns = $state(null); // { id, host, ip, label }
   let dnsBusy = $state(false);
   let muteBusy = $state('');
+  let restartBusy = $state('');
   let showMuted = $state(false);
 
   async function load() {
@@ -127,11 +128,27 @@
     }).filter((g) => g.items.length || g.key !== 'info'),
   );
 
+  async function restartContainer(name) {
+    if (!confirm(`Restart Docker container "${name}"?`)) return;
+    restartBusy = name;
+    notice = null;
+    try {
+      await api(`/docker/containers/${encodeURIComponent(name)}/restart`, { method: 'POST' });
+      notice = { text: `Restarted container ${name}. Re-checking shortly…`, err: false };
+      onchanged?.(4000);
+    } catch (e) {
+      notice = { text: e.message, err: true };
+    } finally {
+      restartBusy = '';
+    }
+  }
+
   function fix(p, f) {
     notice = null;
     if (f.action === 'remove_site') removing = { hosts: [f.params.host] };
     else if (f.action === 'edit_site') editing = { hosts: [f.params.host] };
     else if (f.action === 'set_dns') confirmDns = { id: p.id, host: f.params.host, ip: f.params.ip, provider: f.params.provider, label: f.label };
+    else if (f.action === 'restart_container') restartContainer(f.params.container);
   }
 
   function changed(text, closing) {
@@ -262,7 +279,13 @@
                   <button class="ghost small-btn" disabled={muteBusy === sg.host} title="Mute alerts for this site until unmuted" onclick={() => muteSite(sg.host, null)}><BellOff size={12} /> Mute</button>
                 {/if}
                 {#each sg.fixes as f}
-                  <button class="small-btn" class:danger={f.action === 'remove_site'} class:ghost={f.action !== 'remove_site'} onclick={() => fix(f._problem, f)}>{f.label}</button>
+                  <button
+                    class="small-btn"
+                    class:danger={f.action === 'remove_site'}
+                    class:ghost={f.action !== 'remove_site'}
+                    disabled={f.action === 'restart_container' && restartBusy === f.params?.container}
+                    onclick={() => fix(f._problem, f)}
+                  >{f.action === 'restart_container' && restartBusy === f.params?.container ? 'Restarting…' : f.label}</button>
                 {/each}
               </div>
             </div>

@@ -6,13 +6,12 @@ Built with **Rust (Axum)**, **Svelte 5**, and **SQLite**.
 
 ## Features
 
-- **Visual Site Editor (Lossless)** — Edit sites using structured cards (addresses, routes, upstreams, HTTPS/TLS, basic auth, IP allowlists, headers, snippets) or switch to raw `Caddyfile` mode. Unedited directives round-trip byte-for-byte, with route-shadowing warnings and automatic rollback if Caddy rejects a reload.
-- **Sites Dashboard** — Live upstream reachability, 24-hour uptime bars and latency sparklines, TLS certificate expiry badges, and automatic **LAN only**, **Auth**, **On-demand**, **Static**, and **Redirect** tags with one-click filtering.
+- **Visual Site Editor (Lossless)** — Edit sites using structured cards (addresses, routes, upstreams, HTTPS/TLS, basic auth, IP allowlists, headers, snippets) or switch to raw `Caddyfile` mode. Includes **Starter Templates** (*Docker proxy*, *LAN-only proxy*, *Static site*, *Redirect*), live diff preview, route-shadowing warnings, and automatic rollback if Caddy rejects a reload.
+- **Sites Dashboard & One-Click Pause** — Live upstream reachability, 24-hour uptime bars and latency sparklines, per-site request & `5xx` error counters, TLS certificate expiry badges, automatic **LAN only**, **Auth**, **On-demand**, **Static**, and **Redirect** tags, plus one-click **Disable / Re-enable** (comments out a site block cleanly without deleting it).
 - **Topology Map** — Interactive flow view mapping Domains → Caddy Proxy → Upstreams & Targets grouped by Docker network, host/LAN IPs, external upstreams, and static/redirect handlers.
-- **Smart Problems & Diagnostics** — Continuously checks upstream reachability, DNS resolution (with optional Cloudflare/Porkbun one-click DNS fixes), TLS certificates, and ACME log errors. Groups issues by site, supports per-site **Mute / 24h Snooze**, and diagnoses Docker issues (stopped containers, wrong network, stale `network_mode: container:<parent>` namespaces, and Caddyshack network mismatches).
+- **Smart Problems, Diagnostics & Webhooks** — Continuously checks upstream reachability, DNS resolution (with optional Cloudflare/Porkbun one-click DNS fixes), TLS certificates, and ACME log errors. Groups issues by site, supports per-site **Mute / 24h Snooze**, sends **Discord / Slack / ntfy / Generic** alert webhooks with configurable grace periods, and diagnoses Docker issues (stopped containers, wrong network, stale `network_mode: container:<parent>` namespaces, and opt-in container restarts via `DOCKER_ALLOW_RESTART=true`).
 - **Live Caddy Logs** — Filterable log viewer for your Caddy container by host, severity level, HTTP status class (`2xx`–`5xx`), and search text, with expandable raw JSON and 3-second live streaming.
-- **Multi-Network Docker Discovery** — Automatically discovers every Docker network attached to your Caddy container for container matching and upstream picker suggestions.
-- **Config & History** — View the live Caddy JSON config, raw `Caddyfile`, and full change history with one-click restore.
+- **Snippets, Globals & History** — Edit global `{ ... }` options and reusable `(snippet)` blocks right in the UI, inspect live Caddy JSON config and raw `Caddyfile`, and restore any previous version from change history.
 - **Auth & Passkeys** — Email/password login plus WebAuthn passkeys, light/dark/system theme toggle.
 
 ## Quick Start (Docker Compose)
@@ -77,6 +76,7 @@ Built with **Rust (Axum)**, **Svelte 5**, and **SQLite**.
 | `CADDY_CONTAINER` | Caddy's Docker container name (for network discovery & logs) | `caddy` |
 | `DOCKER_NETWORK` | Fallback Docker network if `CADDY_CONTAINER` can't be inspected | `caddy_default` |
 | `DOCKER_IGNORE` | Comma-separated container names excluded from orphan checks | `caddy,caddyshack-app` |
+| `DOCKER_ALLOW_RESTART` | Enable opt-in container restart buttons on Problems (`true`/`false`) | `false` |
 | `POLL_INTERVAL_SECS` | Upstream health probe interval (seconds) | `60` |
 | `DNS_RESOLVERS` | Public DNS resolvers for DNS checks | `1.1.1.1,8.8.8.8` |
 | `DATABASE_PATH` | SQLite database path | `caddyshack.db` |

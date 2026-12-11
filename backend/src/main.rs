@@ -34,6 +34,7 @@ pub struct Config {
     pub docker_network: String,
     pub caddy_container: String,
     pub docker_ignore: Vec<String>,
+    pub docker_allow_restart: bool,
     pub poll_interval: Duration,
     pub dns_resolvers: Vec<IpAddr>,
 }
@@ -93,8 +94,10 @@ fn connect_docker() -> Option<Arc<bollard::Docker>> {
 /// `GET /api/settings`: non-secret configuration the UI needs to display.
 async fn settings(State(state): State<AppState>, _auth: auth::AuthUser) -> Json<Value> {
     Json(json!({
+        "version": env!("CARGO_PKG_VERSION"),
         "expected_ips": state.cfg.expected_ips.iter().map(|ip| ip.to_string()).collect::<Vec<_>>(),
         "docker": state.docker.is_some(),
+        "docker_allow_restart": state.cfg.docker_allow_restart,
         "caddy_container": state.cfg.caddy_container,
         "secret_key_set": state.cfg.secret_key.is_some(),
     }))
@@ -143,6 +146,7 @@ async fn main() -> anyhow::Result<()> {
         docker_network: env("DOCKER_NETWORK", "caddy_default"),
         caddy_container: env("CADDY_CONTAINER", "caddy"),
         docker_ignore: env_list("DOCKER_IGNORE", "caddy,caddyshack-app"),
+        docker_allow_restart: matches!(env("DOCKER_ALLOW_RESTART", "false").to_ascii_lowercase().as_str(), "true" | "1" | "yes"),
         poll_interval: Duration::from_secs(env("POLL_INTERVAL_SECS", "60").parse::<u64>().unwrap_or(60).max(5)),
         dns_resolvers: env_ips("DNS_RESOLVERS", "1.1.1.1,8.8.8.8")?,
     };
@@ -195,11 +199,20 @@ async fn main() -> anyhow::Result<()> {
         .route("/caddy/sites/validate", post(caddy::validate_site))
         .route("/caddy/sites/add", post(caddy::add_site))
         .route("/caddy/sites/edit", post(caddy::edit_site))
+        .route("/caddy/sites/disable", post(caddy::disable_site))
+        .route("/caddy/sites/enable", post(caddy::enable_site))
+        .route("/caddy/globals", get(caddy::globals_and_snippets).post(caddy::save_globals))
+        .route("/caddy/snippets", post(caddy::save_snippet))
+        .route("/caddy/snippets/{name}", delete(caddy::delete_snippet))
         .route("/caddy/logs", get(docker::caddy_logs_handler))
         .route("/docker/containers", get(docker::containers))
+        .route("/docker/containers/{name}/restart", post(docker::restart_container_handler))
         .route("/problems", get(health::problems_handler))
         .route("/problems/mute", post(health::mute_site))
         .route("/problems/mute/{host}", delete(health::unmute_site))
+        .route("/webhooks", get(health::list_webhooks).post(health::create_webhook))
+        .route("/webhooks/{id}", delete(health::delete_webhook))
+        .route("/webhooks/{id}/test", post(health::test_webhook))
         .route("/health/refresh", post(health::refresh))
         .route("/dns/providers", get(dns::list_providers))
         .route("/dns/providers/{kind}", put(dns::set_provider).delete(dns::delete_provider))

@@ -199,6 +199,42 @@
     }
   }
 
+  function applyTemplate(kind) {
+    if (!form) return;
+    const indent = form.style?.indent ?? form.indent ?? '\t';
+    const defImports = (form.defaults ?? []).map((name) => ({ type: 'import', raw: null, comment: null, matcher: null, name, args: [] }));
+    const existingAddrs = model?.header?.addresses ?? [];
+    let items = [...defImports];
+    if (kind === 'docker') {
+      items.push(newProxyRoute(null, 'app:8080'));
+    } else if (kind === 'lan') {
+      items.push(
+        { type: 'directive', raw: null, comment: null, matcher: null, name: '@outside', args: ['not', 'remote_ip', '192.168.1.0/24'], body: null },
+        { type: 'directive', raw: null, comment: null, matcher: null, name: 'respond', args: ['@outside', '"Forbidden"', '403'], body: null },
+        newProxyRoute(null, 'app:8080'),
+      );
+    } else if (kind === 'static') {
+      items.push(
+        { type: 'directive', raw: null, comment: null, matcher: null, name: 'root', args: ['*', '/srv/site'], body: null },
+        { type: 'directive', raw: null, comment: null, matcher: null, name: 'encode', args: ['zstd', 'gzip'], body: null },
+        { type: 'directive', raw: null, comment: null, matcher: null, name: 'file_server', args: [], body: null },
+      );
+    } else if (kind === 'redirect') {
+      items.push(
+        { type: 'directive', raw: null, comment: null, matcher: null, name: 'redir', args: ['https://example.com{uri}', 'permanent'], body: null },
+      );
+    }
+    model = {
+      kind: 'site', leading: [], header: { raw: null, addresses: existingAddrs, comment: null },
+      matcher: null, handle: null, close: null,
+      style: { indent, base: '' },
+      items,
+    };
+    modelGen++;
+    version++;
+    render();
+  }
+
   async function save() {
     if (!settled) return;
     busy = true;
@@ -237,6 +273,15 @@
     {#if block?.parent}<p class="muted">This block lives inside <code>{block.parent}</code>.</p>{/if}
     {#if adding && form?.expected_ips?.length}
       <p class="muted small">DNS should point at {form.expected_ips.join(', ')}.</p>
+    {/if}
+    {#if adding && mode === 'visual' && model}
+      <div class="tpl-bar">
+        <span class="muted small">Starter template:</span>
+        <button class="ghost small-btn" onclick={() => applyTemplate('docker')}>Docker proxy</button>
+        <button class="ghost small-btn" onclick={() => applyTemplate('lan')}>LAN-only proxy</button>
+        <button class="ghost small-btn" onclick={() => applyTemplate('static')}>Static site</button>
+        <button class="ghost small-btn" onclick={() => applyTemplate('redirect')}>Redirect</button>
+      </div>
     {/if}
     {#if visualError}<div class="banner"><TriangleAlert size={16} /><span>Can't open this in visual mode: {visualError}</span></div>{/if}
 
@@ -303,4 +348,5 @@
   .foot { margin: 18px -22px -22px; padding: 14px 22px; border-top: 1px solid var(--border); background: var(--panel); position: sticky; bottom: -22px; }
   .msg { margin: 12px 0 0; }
   .msg .mono { white-space: pre-wrap; word-break: break-word; }
+  .tpl-bar { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; margin: 0 0 12px; }
 </style>

@@ -13,10 +13,11 @@ COPY backend/src ./src
 RUN touch src/main.rs && cargo build --release
 
 FROM debian:bookworm-slim
-RUN apt-get update && apt-get install -y --no-install-recommends libssl3 ca-certificates && rm -rf /var/lib/apt/lists/*
+RUN apt-get update && apt-get install -y --no-install-recommends libssl3 ca-certificates curl && rm -rf /var/lib/apt/lists/*
 COPY --from=api /src/target/release/caddyshack /usr/local/bin/caddyshack
 COPY --from=web /web/dist /app/static
 ENV STATIC_DIR=/app/static DATABASE_PATH=/data/caddyshack.db BIND=0.0.0.0:8080
 VOLUME /data
 EXPOSE 8080
+HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 CMD curl -fsS http://127.0.0.1:8080/healthz || exit 1
 CMD ["caddyshack"]

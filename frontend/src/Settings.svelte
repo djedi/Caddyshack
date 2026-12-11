@@ -1,6 +1,6 @@
 <script>
   import { api, fmtDate } from './lib/api.js';
-  import { Network, Cloud, TriangleAlert, Save, Trash2, CircleCheck } from '@lucide/svelte';
+  import { Network, Cloud, TriangleAlert, Save, Trash2, CircleCheck, Bell, Send, Plus } from '@lucide/svelte';
 
   const PROVIDERS = [
     { kind: 'cloudflare', title: 'Cloudflare', fields: [{ key: 'token', label: 'API token', type: 'password' }] },
@@ -16,6 +16,11 @@
 
   let settings = $state(null);
   let configured = $state({});
+  let webhooks = $state([]);
+  let whForm = $state({ name: '', kind: 'discord', url: '', grace_secs: 180 });
+  let whMsg = $state('');
+  let whErr = $state('');
+  let whBusy = $state(false);
   let forms = $state({ cloudflare: { token: '' }, porkbun: { api_key: '', secret_key: '' } });
   let msgs = $state({});
   let errs = $state({});
@@ -25,14 +30,55 @@
 
   async function load() {
     try {
-      const [list, s] = await Promise.all([api('/dns/providers'), api('/settings')]);
+      const [list, s, wh] = await Promise.all([api('/dns/providers'), api('/settings'), api('/webhooks')]);
       configured = Object.fromEntries(list.map((p) => [p.kind, p]));
       settings = s;
+      webhooks = wh.webhooks ?? [];
     } catch (e) {
       pageErr = e.message;
     }
   }
   load();
+
+  async function addWebhook(e) {
+    e.preventDefault();
+    whBusy = true; whMsg = ''; whErr = '';
+    try {
+      await api('/webhooks', {
+        method: 'POST',
+        body: { name: whForm.name.trim(), kind: whForm.kind, url: whForm.url.trim(), grace_secs: Number(whForm.grace_secs) || 0 },
+      });
+      whForm = { name: '', kind: whForm.kind, url: '', grace_secs: 180 };
+      whMsg = 'Webhook added.';
+      await load();
+    } catch (err) {
+      whErr = err.message;
+    } finally {
+      whBusy = false;
+    }
+  }
+
+  async function removeWebhook(id) {
+    whMsg = ''; whErr = '';
+    try {
+      await api(`/webhooks/${id}`, { method: 'DELETE' });
+      await load();
+    } catch (err) {
+      whErr = err.message;
+    }
+  }
+
+  async function testWebhook(wh) {
+    whBusy = true; whMsg = ''; whErr = '';
+    try {
+      await api(`/webhooks/${wh.id}/test`, { method: 'POST' });
+      whMsg = `Sent test notification to ${wh.name}.`;
+    } catch (err) {
+      whErr = `${wh.name}: ${err.message}`;
+    } finally {
+      whBusy = false;
+    }
+  }
 
   async function save(p, e) {
     e.preventDefault();
@@ -89,10 +135,65 @@
         <p class="muted">None configured.</p>
       {/if}
       {#if settings.caddy_container}
-        <p class="muted small">Caddy container: <span class="mono">{settings.caddy_container}</span>{settings.docker ? '' : ' (Docker unavailable)'}</p>
+        <p class="muted small">
+          Caddy container: <span class="mono">{settings.caddy_container}</span>{settings.docker ? '' : ' (Docker unavailable)'}
+          · Version: <span class="mono">v{settings.version ?? '2.0.0'}</span>
+          · Container restarts: <span class="mono">{settings.docker_allow_restart ? 'enabled' : 'disabled'}</span>
+        </p>
       {/if}
     </section>
   {/if}
+
+  <section class="panel">
+    <h2><span class="hi"><Bell size={16} /></span>Alert Webhooks</h2>
+    <p class="muted small">Notify Discord, Slack, ntfy, or a generic webhook when an unmuted upstream stays down past the grace period or a certificate expires within 7 days.</p>
+
+    {#if webhooks.length}
+      <div class="wh-list">
+        {#each webhooks as wh (wh.id)}
+          <div class="wh-row">
+            <div class="wh-info">
+              <b>{wh.name}</b>
+              <span class="pill">{wh.kind}</span>
+              <span class="muted small">grace {wh.grace_secs}s</span>
+              <div class="muted mono small truncate">{wh.url}</div>
+            </div>
+            <div class="wh-acts">
+              <button class="ghost small-btn" disabled={whBusy} onclick={() => testWebhook(wh)}><Send size={12} /> Test</button>
+              <button class="danger small-btn" onclick={() => removeWebhook(wh.id)}><Trash2 size={12} /></button>
+            </div>
+          </div>
+        {/each}
+      </div>
+    {/if}
+
+    <form class="wh-form" onsubmit={addWebhook}>
+      <div class="wh-grid">
+        <div>
+          <label for="wh-name">Name</label>
+          <input id="wh-name" placeholder="Home Alerts" bind:value={whForm.name} required />
+        </div>
+        <div>
+          <label for="wh-kind">Type</label>
+          <select id="wh-kind" bind:value={whForm.kind}>
+            <option value="discord">Discord</option>
+            <option value="slack">Slack</option>
+            <option value="ntfy">ntfy</option>
+            <option value="generic">Generic JSON</option>
+          </select>
+        </div>
+        <div>
+          <label for="wh-grace">Grace period (sec)</label>
+          <input id="wh-grace" type="number" min="0" max="86400" bind:value={whForm.grace_secs} />
+        </div>
+      </div>
+      <label for="wh-url">Webhook URL</label>
+      <input id="wh-url" type="url" placeholder="https://ntfy.sh/my-caddy-alerts" bind:value={whForm.url} required />
+      <button type="submit" disabled={whBusy}><Plus size={14} /> Add webhook</button>
+    </form>
+    {#if whMsg}<div class="ok">{whMsg}</div>{/if}
+    {#if whErr}<div class="error">{whErr}</div>{/if}
+  </section>
 
   <div class="grid">
     {#each PROVIDERS as p}
@@ -154,4 +255,11 @@
   .banner { align-items: flex-start; margin: 0; }
   form button { margin-top: 16px; }
   .remove { margin-top: 12px; }
+  .wh-list { margin: 10px 0 14px; border-top: 1px solid var(--border); }
+  .wh-row { display: flex; justify-content: space-between; align-items: center; gap: 12px; padding: 10px 0; border-bottom: 1px solid var(--border); }
+  .wh-info { min-width: 0; flex: 1; display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .wh-acts { display: flex; gap: 6px; flex-shrink: 0; }
+  .wh-grid { display: grid; grid-template-columns: 1.5fr 1fr 1fr; gap: 10px; }
+  .truncate { width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  @media (max-width: 700px) { .wh-grid { grid-template-columns: 1fr; } }
 </style>

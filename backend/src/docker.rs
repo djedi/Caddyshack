@@ -1,9 +1,9 @@
 use std::collections::{BTreeSet, HashMap};
 use std::net::IpAddr;
 
-use axum::extract::{Query, State};
+use axum::extract::{Path, Query, State};
 use axum::Json;
-use bollard::container::{ListContainersOptions, LogsOptions};
+use bollard::container::{ListContainersOptions, LogsOptions, RestartContainerOptions};
 use bollard::Docker;
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
@@ -11,7 +11,7 @@ use serde_json::{json, Value};
 
 use crate::auth::AuthUser;
 use crate::caddy;
-use crate::error::AppResult;
+use crate::error::{AppError, AppResult};
 use crate::AppState;
 
 #[derive(Serialize, Clone, Debug)]
@@ -44,6 +44,13 @@ pub struct HostContainer {
 pub struct StaleNetns {
     pub child: String,
     pub parent: String,
+}
+
+#[derive(Serialize, Clone, Debug, Default)]
+pub struct SiteTraffic {
+    pub requests: u64,
+    pub errors_4xx: u64,
+    pub errors_5xx: u64,
 }
 
 #[derive(Serialize, Clone, Debug)]
@@ -494,6 +501,66 @@ pub async fn caddy_logs_handler(
         "entries": filtered,
         "hosts": hosts.into_iter().collect::<Vec<_>>(),
     })))
+}
+
+/// Summarise recent HTTP requests and 4xx/5xx error counts per host from Caddy's JSON access logs.
+pub async fn log_traffic_summary(docker: &Docker, container: &str) -> HashMap<String, SiteTraffic> {
+    let since = crate::db::now() - 24 * 3600;
+    let opts = LogsOptions::<String> {
+        stdout: true,
+        stderr: true,
+        since,
+        tail: "2000".into(),
+        timestamps: false,
+        ..Default::default()
+    };
+    let mut stream = docker.logs(container, Some(opts));
+    let mut buf = String::new();
+    let mut out: HashMap<String, SiteTraffic> = HashMap::new();
+    let mut ingest = |line: &str| {
+        let Some(e) = parse_caddy_log_line(line) else { return };
+        let (Some(host), Some(status)) = (e.host, e.status) else { return };
+        let entry = out.entry(host.to_ascii_lowercase()).or_default();
+        entry.requests += 1;
+        if (400..500).contains(&status) {
+            entry.errors_4xx += 1;
+        } else if status >= 500 {
+            entry.errors_5xx += 1;
+        }
+    };
+    while let Some(Ok(chunk)) = stream.next().await {
+        buf.push_str(&String::from_utf8_lossy(&chunk.into_bytes()));
+        while let Some(i) = buf.find('\n') {
+            let line: String = buf.drain(..=i).collect();
+            ingest(&line);
+        }
+    }
+    ingest(&buf);
+    out
+}
+
+/// Opt-in container restart (`DOCKER_ALLOW_RESTART=true`).
+pub async fn restart_container_handler(
+    State(state): State<AppState>,
+    auth: AuthUser,
+    Path(name): Path<String>,
+) -> AppResult<Json<Value>> {
+    if !state.cfg.docker_allow_restart {
+        return Err(AppError::BadRequest("Container restarts are disabled (set DOCKER_ALLOW_RESTART=true to enable)".into()));
+    }
+    let Some(docker) = state.docker.clone() else {
+        return Err(AppError::Upstream("Docker socket unavailable".into()));
+    };
+    let clean = name.trim();
+    if clean.is_empty() || clean.contains('/') || clean.contains("..") {
+        return Err(AppError::BadRequest("Invalid container name".into()));
+    }
+    tracing::info!("{} restarting container {clean}", auth.user.email);
+    docker
+        .restart_container(clean, Some(RestartContainerOptions { t: 10 }))
+        .await
+        .map_err(|e| AppError::Upstream(format!("Failed to restart {clean}: {e}")))?;
+    Ok(Json(json!({ "ok": true, "container": clean })))
 }
 
 /// Match a dial host (no port) to a container by name, network alias or network IP (v4 or v6).

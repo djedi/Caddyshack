@@ -471,6 +471,288 @@ pub fn unsupported_syntax(text: &str) -> Result<(), String> {
     Ok(())
 }
 
+// --- disable / enable site blocks ---
+
+const DISABLED_OPEN: &str = "# [caddyshack:disabled ";
+const DISABLED_CLOSE: &str = "# [/caddyshack:disabled]";
+
+#[derive(serde::Serialize, Debug, Clone, PartialEq)]
+pub struct DisabledSite {
+    pub hosts: Vec<String>,
+    pub text: String,
+}
+
+/// Find all site blocks paused by Caddyshack via `# [caddyshack:disabled ...]`.
+pub fn list_disabled(content: &str) -> Vec<DisabledSite> {
+    let lines: Vec<&str> = content.lines().collect();
+    let mut out = vec![];
+    let mut i = 0;
+    while i < lines.len() {
+        let trimmed = lines[i].trim();
+        if let Some(rest) = trimmed.strip_prefix(DISABLED_OPEN).and_then(|s| s.strip_suffix(']')) {
+            let hosts: Vec<String> = rest.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect();
+            let mut body = vec![];
+            let mut j = i + 1;
+            let mut closed = false;
+            while j < lines.len() {
+                if lines[j].trim() == DISABLED_CLOSE {
+                    closed = true;
+                    break;
+                }
+                let raw = lines[j];
+                let ws_len = raw.len() - raw.trim_start().len();
+                let (indent, after) = raw.split_at(ws_len);
+                let uncommented = after.strip_prefix("# ").or_else(|| after.strip_prefix('#')).unwrap_or(after);
+                body.push(format!("{indent}{uncommented}"));
+                j += 1;
+            }
+            if closed && !hosts.is_empty() {
+                out.push(DisabledSite { hosts, text: body.join("\n") });
+                i = j + 1;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    out
+}
+
+/// Comment out a single-range site block so Caddy stops serving it while preserving its exact text.
+pub fn disable_block(content: &str, t: &Target) -> Result<String, String> {
+    if t.ranges.len() != 1 {
+        return Err("This site is split across non-adjacent lines; edit the Caddyfile directly".into());
+    }
+    let lines: Vec<&str> = content.lines().collect();
+    let r = &t.ranges[0];
+    if r.start >= r.end || r.end > lines.len() {
+        return Err("Target is out of date; reload and try again".into());
+    }
+    let indent: String = lines[r.start].chars().take_while(|c| c.is_whitespace()).collect();
+    let mut wrapped = Vec::with_capacity(r.end - r.start + 2);
+    wrapped.push(format!("{indent}{DISABLED_OPEN}{}]", t.hosts.join(",")));
+    for l in &lines[r.start..r.end] {
+        if l.trim().is_empty() {
+            wrapped.push(format!("{indent}#"));
+        } else if let Some(rest) = l.strip_prefix(&indent) {
+            wrapped.push(format!("{indent}# {rest}"));
+        } else {
+            wrapped.push(format!("# {l}"));
+        }
+    }
+    wrapped.push(format!("{indent}{DISABLED_CLOSE}"));
+    let mut out: Vec<String> = lines[..r.start].iter().map(|s| s.to_string()).collect();
+    out.extend(wrapped);
+    out.extend(lines[r.end..].iter().map(|s| s.to_string()));
+    let mut s = out.join("\n");
+    if content.ends_with('\n') {
+        s.push('\n');
+    }
+    Ok(s)
+}
+
+/// Restore a previously disabled site block matching `host`.
+pub fn enable_site(content: &str, host: &str) -> Result<String, String> {
+    let target = normalize_host(host);
+    let lines: Vec<&str> = content.lines().collect();
+    let mut i = 0;
+    while i < lines.len() {
+        let trimmed = lines[i].trim();
+        if let Some(rest) = trimmed.strip_prefix(DISABLED_OPEN).and_then(|s| s.strip_suffix(']')) {
+            let hosts: Vec<String> = rest.split(',').map(|s| normalize_host(s.trim())).filter(|s| !s.is_empty()).collect();
+            let mut j = i + 1;
+            let mut closed = false;
+            while j < lines.len() {
+                if lines[j].trim() == DISABLED_CLOSE {
+                    closed = true;
+                    break;
+                }
+                j += 1;
+            }
+            if closed && hosts.iter().any(|h| h == &target) {
+                let mut restored = Vec::with_capacity(j - i);
+                for raw in &lines[i + 1..j] {
+                    let ws_len = raw.len() - raw.trim_start().len();
+                    let (indent, after) = raw.split_at(ws_len);
+                    let uncommented = after.strip_prefix("# ").or_else(|| after.strip_prefix('#')).unwrap_or(after);
+                    if uncommented.is_empty() {
+                        restored.push(String::new());
+                    } else {
+                        restored.push(format!("{indent}{uncommented}"));
+                    }
+                }
+                let mut out: Vec<String> = lines[..i].iter().map(|s| s.to_string()).collect();
+                out.extend(restored);
+                out.extend(lines[j + 1..].iter().map(|s| s.to_string()));
+                let mut s = out.join("\n");
+                if content.ends_with('\n') {
+                    s.push('\n');
+                }
+                return Ok(s);
+            }
+        }
+        i += 1;
+    }
+    Err(format!("No disabled block for {host} found in the Caddyfile"))
+}
+
+// --- global options & snippet editing ---
+
+/// Return the global options `{ ... }` block's line range and inner text, if present.
+pub fn get_globals(content: &str) -> Option<(std::ops::Range<usize>, String)> {
+    let lines: Vec<&str> = content.lines().collect();
+    let mut i = 0;
+    let start = loop {
+        let off = lines[i.min(lines.len())..].iter().position(|l| !split_comment(l).0.trim().is_empty())?;
+        let at = i + off;
+        let t = split_comment(lines[at]).0.trim();
+        if t.starts_with('(') {
+            i = block_end(&lines, at).unwrap_or(lines.len()) + 1;
+            continue;
+        }
+        break at;
+    };
+    if split_comment(lines[start]).0.trim() != "{" {
+        return None;
+    }
+    let end = block_end(&lines, start)?;
+    let body = if end > start + 1 { &lines[start + 1..end] } else { &[][..] };
+    let min = body.iter().filter(|l| !l.trim().is_empty()).map(|l| l.len() - l.trim_start().len()).min().unwrap_or(0);
+    let text: Vec<&str> = body.iter().map(|l| if l.len() >= min { &l[min..] } else { l.trim_start() }).collect();
+    Some((start..end + 1, text.join("\n")))
+}
+
+/// Replace (or prepend) the global options `{ ... }` block with `body` (inner lines without outer braces).
+pub fn save_globals(content: &str, body: &str) -> Result<String, String> {
+    let style = infer_style(content);
+    let trimmed = body.trim();
+    if !trimmed.is_empty() && !balanced(trimmed) {
+        return Err("Unbalanced braces in global options".into());
+    }
+    let formatted: Vec<String> = if trimmed.is_empty() {
+        vec![]
+    } else {
+        let mut v = vec!["{".to_string()];
+        for l in trimmed.lines() {
+            if l.trim().is_empty() {
+                v.push(String::new());
+            } else {
+                v.push(format!("{}{l}", style.indent));
+            }
+        }
+        v.push("}".to_string());
+        v
+    };
+    let lines: Vec<&str> = content.lines().collect();
+    let mut out: Vec<String> = if let Some((r, _)) = get_globals(content) {
+        let mut v: Vec<String> = lines[..r.start].iter().map(|s| s.to_string()).collect();
+        v.extend(formatted);
+        v.extend(lines[r.end..].iter().map(|s| s.to_string()));
+        v
+    } else if formatted.is_empty() {
+        lines.iter().map(|s| s.to_string()).collect()
+    } else {
+        let mut v = formatted;
+        v.push(String::new());
+        v.extend(lines.iter().map(|s| s.to_string()));
+        v
+    };
+    while out.first().is_some_and(|l| l.trim().is_empty()) {
+        out.remove(0);
+    }
+    let mut s = out.join("\n");
+    if content.is_empty() || content.ends_with('\n') {
+        s.push('\n');
+    }
+    Ok(s)
+}
+
+fn find_snippet_range(lines: &[&str], name: &str) -> Option<std::ops::Range<usize>> {
+    let mut i = 0;
+    while i < lines.len() {
+        let t = lines[i].trim();
+        if t.is_empty() || t.starts_with('#') || brace_delta(lines[i]) <= 0 {
+            i += 1;
+            continue;
+        }
+        let end = block_end(lines, i)?;
+        let header = t[..t.find('{').unwrap_or(t.len())].trim();
+        if let Some(n) = header.strip_prefix('(').and_then(|h| h.strip_suffix(')')) {
+            if n.trim() == name {
+                return Some(i..end + 1);
+            }
+        }
+        i = end + 1;
+    }
+    None
+}
+
+/// Update an existing `(name) { ... }` snippet or insert a new one after globals/snippets.
+pub fn save_snippet(content: &str, name: &str, body: &str) -> Result<String, String> {
+    let name = name.trim();
+    if name.is_empty() || name.chars().any(|c| c.is_whitespace() || c == '(' || c == ')' || c == '{' || c == '}') {
+        return Err("Invalid snippet name".into());
+    }
+    let trimmed = body.trim();
+    if !balanced(trimmed) {
+        return Err("Unbalanced braces in snippet".into());
+    }
+    let style = infer_style(content);
+    let mut block = vec![format!("({name}) {{")];
+    for l in trimmed.lines() {
+        if l.trim().is_empty() {
+            block.push(String::new());
+        } else {
+            block.push(format!("{}{l}", style.indent));
+        }
+    }
+    block.push("}".to_string());
+
+    let lines: Vec<&str> = content.lines().collect();
+    let out: Vec<String> = if let Some(r) = find_snippet_range(&lines, name) {
+        let mut v: Vec<String> = lines[..r.start].iter().map(|s| s.to_string()).collect();
+        v.extend(block);
+        v.extend(lines[r.end..].iter().map(|s| s.to_string()));
+        v
+    } else {
+        // Insert right after the global block if present, otherwise at the top.
+        let insert_at = get_globals(content).map(|(r, _)| r.end).unwrap_or(0);
+        let mut v: Vec<String> = lines[..insert_at].iter().map(|s| s.to_string()).collect();
+        if !v.is_empty() && !v.last().unwrap().trim().is_empty() {
+            v.push(String::new());
+        }
+        v.extend(block);
+        if insert_at < lines.len() && !lines[insert_at].trim().is_empty() {
+            v.push(String::new());
+        }
+        v.extend(lines[insert_at..].iter().map(|s| s.to_string()));
+        v
+    };
+    let mut s = out.join("\n");
+    if content.is_empty() || content.ends_with('\n') {
+        s.push('\n');
+    }
+    Ok(s)
+}
+
+/// Remove a `(name) { ... }` snippet definition from the Caddyfile.
+pub fn delete_snippet(content: &str, name: &str) -> Result<String, String> {
+    let lines: Vec<&str> = content.lines().collect();
+    let Some(r) = find_snippet_range(&lines, name.trim()) else {
+        return Err(format!("Snippet ({name}) not found"));
+    };
+    let mut end = r.end;
+    if end < lines.len() && lines[end].trim().is_empty() {
+        end += 1;
+    }
+    let mut out: Vec<&str> = lines[..r.start].to_vec();
+    out.extend(&lines[end..]);
+    let mut s = out.join("\n");
+    if content.ends_with('\n') {
+        s.push('\n');
+    }
+    Ok(s)
+}
+
 /// Hosts in a site header line: the tokens before `{`, split on commas.
 fn header_line_hosts(line: &str) -> Vec<String> {
     tokens(line).iter().take_while(|t| *t != "{").flat_map(|t| t.split(',').map(str::to_string).collect::<Vec<_>>()).filter(|s| !s.trim().is_empty()).map(|s| normalize_host(&s)).collect()

@@ -4,7 +4,7 @@
   import {
     RefreshCw, Search, Shield, KeyRound, FolderOpen, CornerUpRight,
     Server, Box, Globe, Pencil, ScrollText, ExternalLink, LoaderCircle,
-    CircleAlert, ArrowRight, Network,
+    CircleAlert, ArrowRight, Network, Activity,
   } from '@lucide/svelte';
 
   let { onchanged, onopenlogs } = $props();
@@ -217,6 +217,11 @@
               {#if e.badges.includes('auth')}<span class="pill b-auth"><KeyRound size={10} /> Auth</span>{/if}
               {#if e.badges.includes('static')}<span class="pill"><FolderOpen size={10} /> Static</span>{/if}
               {#if e.badges.includes('redirect')}<span class="pill"><CornerUpRight size={10} /> Redirect</span>{/if}
+              {#if data.traffic?.[e.host.toLowerCase()]}
+                {@const tr = data.traffic[e.host.toLowerCase()]}
+                <span class="pill mono"><Activity size={10} /> {tr.requests}</span>
+                {#if tr.errors_5xx > 0}<span class="pill bad mono">{tr.errors_5xx} 5xx</span>{/if}
+              {/if}
               {#each e.targetRefs as r}
                 <button
                   class="dial-tag mono"

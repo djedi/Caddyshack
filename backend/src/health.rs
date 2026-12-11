@@ -62,6 +62,7 @@ pub struct Snapshot {
     pub host_containers: Vec<HostContainer>,
     pub stale_netns: Vec<StaleNetns>,
     pub missing_self_networks: Vec<String>,
+    pub traffic: HashMap<String, docker::SiteTraffic>,
     pub docker_error: Option<String>,
     pub sites: Vec<SiteRef>,
     /// Why the most recent poll failed; None after a successful one. The rest of the
@@ -259,23 +260,25 @@ async fn tick(state: &AppState, force_slow: bool) -> anyhow::Result<()> {
         ts.last_slow = Some(Instant::now());
     }
 
-    // (d) containers, host diagnostics, self-network check, (e) TLS log ingest
+    // (d) containers, host diagnostics, self-network check, (e) TLS log ingest & traffic summary
     let mut log_error = None;
-    let (containers, caddy_networks, host_containers, stale_netns, missing_self_networks, docker_error) = match state.docker.clone() {
-        None => (vec![], vec![], vec![], vec![], vec![], Some("Docker socket unavailable".to_string())),
+    let prev_traffic = state.health.read().await.traffic.clone();
+    let (containers, caddy_networks, host_containers, stale_netns, missing_self_networks, traffic, docker_error) = match state.docker.clone() {
+        None => (vec![], vec![], vec![], vec![], vec![], HashMap::new(), Some("Docker socket unavailable".to_string())),
         Some(d) => {
             let listed = docker::list_for_caddy(&d, &state.cfg.caddy_container, &state.cfg.docker_network).await;
             if let Err(e) = ingest_tls_logs(state, &d).await {
                 tracing::warn!("reading {} logs: {e:#}", state.cfg.caddy_container);
                 log_error = Some(format!("Reading logs from container {}: {e:#}", state.cfg.caddy_container));
             }
+            let traffic = if slow { docker::log_traffic_summary(&d, &state.cfg.caddy_container).await } else { prev_traffic };
             match listed {
                 Ok((nets, l)) => {
                     let (host_c, stale) = docker::host_diagnostics(&d).await.unwrap_or_default();
                     let missing_self = docker::missing_self_networks(&d, &nets).await;
-                    (l, nets, host_c, stale, missing_self, None)
+                    (l, nets, host_c, stale, missing_self, traffic, None)
                 }
-                Err(e) => (vec![], vec![], vec![], vec![], vec![], Some(format!("{e:#}"))),
+                Err(e) => (vec![], vec![], vec![], vec![], vec![], traffic, Some(format!("{e:#}"))),
             }
         }
     };
@@ -292,12 +295,14 @@ async fn tick(state: &AppState, force_slow: bool) -> anyhow::Result<()> {
         host_containers,
         stale_netns,
         missing_self_networks,
+        traffic,
         docker_error,
         sites,
         poll_error: None,
         log_error,
     };
-    *state.health.write().await = snap;
+    *state.health.write().await = snap.clone();
+    dispatch_webhooks(state, &snap).await;
     Ok(())
 }
 
@@ -367,6 +372,7 @@ pub struct Inputs<'a> {
     /// `EXPECTED_IPS`; an unresolvable host's DNS fix points at the first IPv4 one.
     pub expected_ips: &'a [IpAddr],
     pub docker_ignore: &'a [String],
+    pub docker_allow_restart: bool,
     /// Whether a `remove_site` fix may be offered for this host (`check_removable` is Ok).
     pub removable: &'a dyn Fn(&str) -> bool,
 }
@@ -575,6 +581,12 @@ pub fn problems(inp: &Inputs) -> Vec<Problem> {
                             format!("No container named {h} on {caddy_nets_str}"),
                         ),
                     };
+                    let mut fixes = site_fixes(host.as_deref(), &removal);
+                    if kind == "container_stopped" && inp.docker_allow_restart {
+                        if let Some(hc) = docker::match_host_container(h, &snap.host_containers) {
+                            fixes.insert(0, fix("restart_container", "Restart container", json!({ "container": hc.name })));
+                        }
+                    }
                     out.push(Problem {
                         id: format!("{kind}:{dial}"),
                         kind,
@@ -583,13 +595,18 @@ pub fn problems(inp: &Inputs) -> Vec<Problem> {
                         subject: dial.clone(),
                         detail,
                         since: None,
-                        fixes: site_fixes(host.as_deref(), &removal),
+                        fixes,
                         muted: false,
                     });
                 }
             }
         }
         for stale in &snap.stale_netns {
+            let fixes = if inp.docker_allow_restart {
+                vec![fix("restart_container", "Restart container", json!({ "container": stale.child }))]
+            } else {
+                vec![]
+            };
             out.push(Problem {
                 id: format!("stale_netns:{}", stale.child),
                 kind: "stale_netns",
@@ -601,7 +618,7 @@ pub fn problems(inp: &Inputs) -> Vec<Problem> {
                     stale.child, stale.parent, stale.parent, stale.child
                 ),
                 since: None,
-                fixes: vec![],
+                fixes,
                 muted: false,
             });
         }
@@ -672,6 +689,7 @@ pub async fn problems_handler(State(state): State<AppState>, _auth: AuthUser) ->
         providers_configured,
         expected_ips: &state.cfg.expected_ips,
         docker_ignore: &state.cfg.docker_ignore,
+        docker_allow_restart: state.cfg.docker_allow_restart,
         removable: &removable,
     });
     let muted = state.db.list_muted_sites()?;
@@ -725,6 +743,163 @@ pub async fn mute_site(State(state): State<AppState>, _auth: AuthUser, Json(req)
 pub async fn unmute_site(State(state): State<AppState>, _auth: AuthUser, Path(host): Path<String>) -> AppResult<Json<Value>> {
     let removed = state.db.unmute_site(&host)?;
     Ok(Json(json!({ "ok": true, "removed": removed })))
+}
+
+// ---------- alert webhooks ----------
+
+async fn send_webhook(http: &reqwest::Client, wh: &db::Webhook, event: &str, title: &str, message: &str) -> anyhow::Result<()> {
+    let req = match wh.kind.as_str() {
+        "discord" => http.post(&wh.url).json(&json!({ "content": format!("**{title}**\n{message}") })),
+        "slack" => http.post(&wh.url).json(&json!({ "text": format!("*{title}*\n{message}") })),
+        "ntfy" => http.post(&wh.url).header("Title", title).body(message.to_string()),
+        _ => http.post(&wh.url).json(&json!({
+            "event": event,
+            "title": title,
+            "message": message,
+            "timestamp": db::now(),
+        })),
+    };
+    let resp = req.send().await?;
+    if !resp.status().is_success() {
+        anyhow::bail!("webhook returned HTTP {}", resp.status());
+    }
+    Ok(())
+}
+
+async fn dispatch_webhooks(state: &AppState, snap: &Snapshot) {
+    let Ok(hooks) = state.db.list_webhooks() else { return };
+    let active_hooks: Vec<db::Webhook> = hooks.into_iter().filter(|h| h.enabled).collect();
+    if active_hooks.is_empty() {
+        return;
+    }
+    let muted: BTreeSet<String> = state
+        .db
+        .list_muted_sites()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|m| m.host.to_ascii_lowercase())
+        .collect();
+    let statuses = state.db.upstream_status_all().unwrap_or_default();
+    let now = db::now();
+
+    for st in &statuses {
+        let Some(site) = snap.sites.iter().find(|s| s.dials.iter().any(|d| d == &st.dial)) else { continue };
+        let host = site.hosts.first().cloned().unwrap_or_else(|| st.dial.clone());
+        if muted.contains(&host.to_ascii_lowercase()) {
+            continue;
+        }
+        let key = format!("down:{}", st.dial);
+        let was_sent = state.db.alert_sent(&key).unwrap_or(false);
+        if !st.up && !was_sent {
+            let down_for = now - st.since;
+            let mut fired = false;
+            for wh in &active_hooks {
+                if down_for >= wh.grace_secs {
+                    if let Err(e) = send_webhook(
+                        &state.http,
+                        wh,
+                        "upstream_down",
+                        &format!("Caddyshack: {host} is down"),
+                        &format!("Upstream {} has been unreachable for {}s.", st.dial, down_for),
+                    )
+                    .await
+                    {
+                        tracing::warn!("webhook {} failed: {e:#}", wh.name);
+                    } else {
+                        fired = true;
+                    }
+                }
+            }
+            if fired {
+                let _ = state.db.mark_alert_sent(&key);
+            }
+        } else if st.up && was_sent {
+            for wh in &active_hooks {
+                let _ = send_webhook(
+                    &state.http,
+                    wh,
+                    "upstream_recovered",
+                    &format!("Caddyshack: {host} recovered"),
+                    &format!("Upstream {} is accepting connections again.", st.dial),
+                )
+                .await;
+            }
+            let _ = state.db.clear_alert_sent(&key);
+        }
+    }
+
+    for (host, cert) in &snap.certs {
+        if muted.contains(&host.to_ascii_lowercase()) {
+            continue;
+        }
+        let key = format!("cert:{host}");
+        let was_sent = state.db.alert_sent(&key).unwrap_or(false);
+        let urgent = cert.as_ref().is_some_and(|c| c.days_left < 7);
+        if urgent && !was_sent {
+            let days = cert.as_ref().unwrap().days_left;
+            for wh in &active_hooks {
+                let _ = send_webhook(
+                    &state.http,
+                    wh,
+                    "cert_expiring",
+                    &format!("Caddyshack: certificate expiring for {host}"),
+                    &format!("TLS certificate for {host} expires in {days} day(s)."),
+                )
+                .await;
+            }
+            let _ = state.db.mark_alert_sent(&key);
+        } else if !urgent && was_sent {
+            let _ = state.db.clear_alert_sent(&key);
+        }
+    }
+}
+
+pub async fn list_webhooks(State(state): State<AppState>, _auth: AuthUser) -> AppResult<Json<Value>> {
+    Ok(Json(json!({ "webhooks": state.db.list_webhooks()? })))
+}
+
+#[derive(Deserialize)]
+pub struct CreateWebhookReq {
+    name: String,
+    kind: String,
+    url: String,
+    #[serde(default = "default_grace")]
+    grace_secs: i64,
+}
+
+fn default_grace() -> i64 {
+    180
+}
+
+pub async fn create_webhook(State(state): State<AppState>, _auth: AuthUser, Json(req): Json<CreateWebhookReq>) -> AppResult<Json<Value>> {
+    let name = req.name.trim();
+    let url = req.url.trim();
+    if name.is_empty() || url.is_empty() {
+        return Err(AppError::BadRequest("name and url are required".into()));
+    }
+    if !matches!(req.kind.as_str(), "generic" | "discord" | "slack" | "ntfy") {
+        return Err(AppError::BadRequest("kind must be generic, discord, slack, or ntfy".into()));
+    }
+    if !url.starts_with("http://") && !url.starts_with("https://") {
+        return Err(AppError::BadRequest("url must start with http:// or https://".into()));
+    }
+    let id = state.db.add_webhook(name, &req.kind, url, req.grace_secs)?;
+    Ok(Json(json!({ "ok": true, "id": id })))
+}
+
+pub async fn delete_webhook(State(state): State<AppState>, _auth: AuthUser, Path(id): Path<i64>) -> AppResult<Json<Value>> {
+    let removed = state.db.delete_webhook(id)?;
+    Ok(Json(json!({ "ok": true, "removed": removed })))
+}
+
+pub async fn test_webhook(State(state): State<AppState>, _auth: AuthUser, Path(id): Path<i64>) -> AppResult<Json<Value>> {
+    let Some(wh) = state.db.get_webhook(id)? else {
+        return Err(AppError::NotFound);
+    };
+    send_webhook(&state.http, &wh, "test", "Caddyshack test alert", "Webhook notifications are working!")
+        .await
+        .map_err(|e| AppError::Upstream(format!("{e:#}")))?;
+    Ok(Json(json!({ "ok": true })))
 }
 
 /// `POST /api/health/refresh`: run one full tick now (waits for any tick in progress).
@@ -803,7 +978,7 @@ mod tests {
         let st = status();
         let ev = tls();
         let ignore = vec!["caddy".to_string()];
-        problems(&Inputs { snapshot: &snap, status: &st, tls_events: &ev, providers_configured: providers, expected_ips: &[ip("1.2.3.4")], docker_ignore: &ignore, removable })
+        problems(&Inputs { snapshot: &snap, status: &st, tls_events: &ev, providers_configured: providers, expected_ips: &[ip("1.2.3.4")], docker_ignore: &ignore, docker_allow_restart: false, removable })
     }
 
     fn find<'a>(ps: &'a [Problem], id: &str) -> &'a Problem {
@@ -841,7 +1016,7 @@ mod tests {
         // No usable IPv4 address to point an unresolvable host at: no set_dns fix.
         let snap = snapshot();
         for exp in [vec![], vec![ip("2001:db8::1")]] {
-            let ps = problems(&Inputs { snapshot: &snap, status: &[], tls_events: &[], providers_configured: true, expected_ips: &exp, docker_ignore: &[], removable: &|_| false });
+            let ps = problems(&Inputs { snapshot: &snap, status: &[], tls_events: &[], providers_configured: true, expected_ips: &exp, docker_ignore: &[], docker_allow_restart: false, removable: &|_| false });
             assert!(find(&ps, "dns_unresolvable:nx.example.com").fixes.is_empty());
         }
 
@@ -877,12 +1052,12 @@ mod tests {
         let mut snap = snapshot();
         let exp = [ip("1.2.3.4")];
         snap.dns.insert("bad.example.com".into(), DnsStatus::Mismatch { ips: vec![ip("1.2.3.4"), ip("2001:db8::9")], expected: exp.to_vec() });
-        let ps = problems(&Inputs { snapshot: &snap, status: &[], tls_events: &[], providers_configured: true, expected_ips: &exp, docker_ignore: &[], removable: &|_| false });
+        let ps = problems(&Inputs { snapshot: &snap, status: &[], tls_events: &[], providers_configured: true, expected_ips: &exp, docker_ignore: &[], docker_allow_restart: false, removable: &|_| false });
         let p = find(&ps, "dns_mismatch:bad.example.com");
         assert!(p.fixes.is_empty());
         assert!(p.detail.contains("AAAA"));
         snap.dns.insert("bad.example.com".into(), DnsStatus::Mismatch { ips: vec![ip("9.9.9.9"), ip("2001:db8::9")], expected: exp.to_vec() });
-        let ps = problems(&Inputs { snapshot: &snap, status: &[], tls_events: &[], providers_configured: true, expected_ips: &exp, docker_ignore: &[], removable: &|_| false });
+        let ps = problems(&Inputs { snapshot: &snap, status: &[], tls_events: &[], providers_configured: true, expected_ips: &exp, docker_ignore: &[], docker_allow_restart: false, removable: &|_| false });
         assert_eq!(actions(find(&ps, "dns_mismatch:bad.example.com")), ["set_dns"]);
     }
 
@@ -904,14 +1079,14 @@ mod tests {
         let snap = snapshot();
         let ev = |host: &str| TlsEvent { host: host.into(), at: 1, level: "error".into(), logger: "tls.obtain".into(), msg: "m".into() };
         let evs = vec![ev("gone.example.com"), ev("*.example.com")];
-        let ps = problems(&Inputs { snapshot: &snap, status: &[], tls_events: &evs, providers_configured: false, expected_ips: &[], docker_ignore: &[], removable: &|_| true });
+        let ps = problems(&Inputs { snapshot: &snap, status: &[], tls_events: &evs, providers_configured: false, expected_ips: &[], docker_ignore: &[], docker_allow_restart: false, removable: &|_| true });
         assert!(!ps.iter().any(|p| p.id == "acme_failure:gone.example.com"));
         assert!(ps.iter().any(|p| p.id == "acme_failure:*.example.com"));
         // Switching a site to HTTP-only drops its stored failure.
         let mut snap = snapshot();
         let evs = vec![ev(&snap.sites[0].hosts[0].clone())];
         let id = format!("acme_failure:{}", evs[0].host);
-        let run = |snap: &Snapshot| problems(&Inputs { snapshot: snap, status: &[], tls_events: &evs, providers_configured: false, expected_ips: &[], docker_ignore: &[], removable: &|_| true });
+        let run = |snap: &Snapshot| problems(&Inputs { snapshot: snap, status: &[], tls_events: &evs, providers_configured: false, expected_ips: &[], docker_ignore: &[], docker_allow_restart: false, removable: &|_| true });
         assert!(run(&snap).iter().any(|p| p.id == id));
         snap.sites[0].tls_hosts.clear();
         assert!(!run(&snap).iter().any(|p| p.id == id));
@@ -921,10 +1096,10 @@ mod tests {
     fn ipv6_only_expected_offers_no_a_record() {
         let mut snap = snapshot();
         snap.dns.insert("bad.example.com".into(), DnsStatus::Mismatch { ips: vec![ip("9.9.9.9")], expected: vec![ip("2001:db8::1")] });
-        let ps = problems(&Inputs { snapshot: &snap, status: &[], tls_events: &[], providers_configured: true, expected_ips: &[], docker_ignore: &[], removable: &|_| false });
+        let ps = problems(&Inputs { snapshot: &snap, status: &[], tls_events: &[], providers_configured: true, expected_ips: &[], docker_ignore: &[], docker_allow_restart: false, removable: &|_| false });
         assert!(find(&ps, "dns_mismatch:bad.example.com").fixes.is_empty());
         snap.dns.insert("bad.example.com".into(), DnsStatus::Mismatch { ips: vec![], expected: vec![ip("2001:db8::1"), ip("192.0.2.1")] });
-        let ps = problems(&Inputs { snapshot: &snap, status: &[], tls_events: &[], providers_configured: true, expected_ips: &[], docker_ignore: &[], removable: &|_| false });
+        let ps = problems(&Inputs { snapshot: &snap, status: &[], tls_events: &[], providers_configured: true, expected_ips: &[], docker_ignore: &[], docker_allow_restart: false, removable: &|_| false });
         assert_eq!(find(&ps, "dns_mismatch:bad.example.com").fixes[0].params["ip"], "192.0.2.1");
     }
 
@@ -959,7 +1134,7 @@ mod tests {
         let mut snap = snapshot();
         snap.sites.push(site("php.example.com", &["unix//var/php.sock"]));
         let st = vec![UpstreamStatus { dial: "unix//var/php.sock".into(), up: false, since: 1, last_checked: 2, last_latency_ms: None }];
-        let ps = problems(&Inputs { snapshot: &snap, status: &st, tls_events: &[], providers_configured: false, expected_ips: &[], docker_ignore: &[], removable: &|_| true });
+        let ps = problems(&Inputs { snapshot: &snap, status: &st, tls_events: &[], providers_configured: false, expected_ips: &[], docker_ignore: &[], docker_allow_restart: false, removable: &|_| true });
         assert!(!ps.iter().any(|p| p.subject.contains("unix")));
     }
 
@@ -968,7 +1143,7 @@ mod tests {
         let mut snap = snapshot();
         snap.docker_error = Some("no socket".into());
         snap.containers.clear();
-        let ps = problems(&Inputs { snapshot: &snap, status: &[], tls_events: &[], providers_configured: false, expected_ips: &[], docker_ignore: &[], removable: &|_| true });
+        let ps = problems(&Inputs { snapshot: &snap, status: &[], tls_events: &[], providers_configured: false, expected_ips: &[], docker_ignore: &[], docker_allow_restart: false, removable: &|_| true });
         assert!(!ps.iter().any(|p| p.kind == "container_missing" || p.kind == "orphan_container"));
     }
 

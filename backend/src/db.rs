@@ -68,6 +68,17 @@ pub struct UpstreamHistory {
     pub buckets: Vec<HistoryBucket>,
 }
 
+#[derive(serde::Serialize, Clone, Debug)]
+pub struct Webhook {
+    pub id: i64,
+    pub name: String,
+    pub kind: String,
+    pub url: String,
+    pub grace_secs: i64,
+    pub enabled: bool,
+    pub created_at: i64,
+}
+
 pub fn now() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -117,7 +128,9 @@ impl Db {
              CREATE TABLE IF NOT EXISTS muted_sites (host TEXT PRIMARY KEY COLLATE NOCASE, until INTEGER, reason TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL);
              CREATE TABLE IF NOT EXISTS upstream_samples (id INTEGER PRIMARY KEY, dial TEXT NOT NULL, at INTEGER NOT NULL, up INTEGER NOT NULL, latency_ms INTEGER);
              CREATE INDEX IF NOT EXISTS idx_upstream_samples_dial_at ON upstream_samples (dial, at);
-             CREATE INDEX IF NOT EXISTS idx_upstream_samples_at ON upstream_samples (at);",
+             CREATE INDEX IF NOT EXISTS idx_upstream_samples_at ON upstream_samples (at);
+             CREATE TABLE IF NOT EXISTS webhooks (id INTEGER PRIMARY KEY, name TEXT NOT NULL, kind TEXT NOT NULL CHECK(kind IN ('generic','discord','slack','ntfy')), url TEXT NOT NULL, grace_secs INTEGER NOT NULL DEFAULT 180, enabled INTEGER NOT NULL DEFAULT 1, created_at INTEGER NOT NULL);
+             CREATE TABLE IF NOT EXISTS alert_state (alert_key TEXT PRIMARY KEY, sent_at INTEGER NOT NULL);",
         )?;
         Ok(Db(Arc::new(Mutex::new(conn))))
     }
@@ -425,6 +438,82 @@ impl Db {
 
     pub fn unmute_site(&self, host: &str) -> anyhow::Result<bool> {
         Ok(self.conn().execute("DELETE FROM muted_sites WHERE host = ?1", [host.trim().to_ascii_lowercase()])? > 0)
+    }
+
+    // --- alert webhooks ---
+
+    pub fn list_webhooks(&self) -> anyhow::Result<Vec<Webhook>> {
+        let c = self.conn();
+        let mut st = c.prepare("SELECT id, name, kind, url, grace_secs, enabled, created_at FROM webhooks ORDER BY id")?;
+        let rows = st
+            .query_map([], |r| {
+                Ok(Webhook {
+                    id: r.get(0)?,
+                    name: r.get(1)?,
+                    kind: r.get(2)?,
+                    url: r.get(3)?,
+                    grace_secs: r.get(4)?,
+                    enabled: r.get::<_, i64>(5)? != 0,
+                    created_at: r.get(6)?,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    pub fn get_webhook(&self, id: i64) -> anyhow::Result<Option<Webhook>> {
+        Ok(self
+            .conn()
+            .query_row(
+                "SELECT id, name, kind, url, grace_secs, enabled, created_at FROM webhooks WHERE id = ?1",
+                [id],
+                |r| {
+                    Ok(Webhook {
+                        id: r.get(0)?,
+                        name: r.get(1)?,
+                        kind: r.get(2)?,
+                        url: r.get(3)?,
+                        grace_secs: r.get(4)?,
+                        enabled: r.get::<_, i64>(5)? != 0,
+                        created_at: r.get(6)?,
+                    })
+                },
+            )
+            .optional()?)
+    }
+
+    pub fn add_webhook(&self, name: &str, kind: &str, url: &str, grace_secs: i64) -> anyhow::Result<i64> {
+        let c = self.conn();
+        c.execute(
+            "INSERT INTO webhooks (name, kind, url, grace_secs, enabled, created_at) VALUES (?1, ?2, ?3, ?4, 1, ?5)",
+            params![name, kind, url, grace_secs.max(0), now()],
+        )?;
+        Ok(c.last_insert_rowid())
+    }
+
+    pub fn delete_webhook(&self, id: i64) -> anyhow::Result<bool> {
+        Ok(self.conn().execute("DELETE FROM webhooks WHERE id = ?1", [id])? > 0)
+    }
+
+    pub fn alert_sent(&self, key: &str) -> anyhow::Result<bool> {
+        Ok(self
+            .conn()
+            .query_row("SELECT 1 FROM alert_state WHERE alert_key = ?1", [key], |_| Ok(true))
+            .optional()?
+            .unwrap_or(false))
+    }
+
+    pub fn mark_alert_sent(&self, key: &str) -> anyhow::Result<()> {
+        self.conn().execute(
+            "INSERT OR REPLACE INTO alert_state (alert_key, sent_at) VALUES (?1, ?2)",
+            params![key, now()],
+        )?;
+        Ok(())
+    }
+
+    pub fn clear_alert_sent(&self, key: &str) -> anyhow::Result<()> {
+        self.conn().execute("DELETE FROM alert_state WHERE alert_key = ?1", [key])?;
+        Ok(())
     }
 
     pub fn upstream_transitions(&self, dial: &str, limit: i64) -> anyhow::Result<Vec<Transition>> {
