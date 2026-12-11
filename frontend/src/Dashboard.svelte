@@ -291,16 +291,23 @@
   </div>
 
   <div class="panel table">
-    <table>
-      <thead><tr><th>Site</th><th>Handlers</th><th>Upstreams</th><th>Certificate</th><th></th></tr></thead>
+    <table class="sites-tbl">
+      <colgroup>
+        <col class="c-site" />
+        <col class="c-handlers" />
+        <col class="c-upstreams" />
+        <col class="c-cert" />
+        <col class="c-actions" />
+      </colgroup>
+      <thead><tr><th>Site</th><th class="col-handlers">Handlers</th><th>Upstreams</th><th>Certificate</th><th></th></tr></thead>
       <tbody>
         {#each sites as s (siteKey(s))}
           <tr class:removing={pending.has(siteKey(s))} out:dissolve>
             <td class="hosts">
               {#each s.hosts as h}
-                <div>{#if linkable(h)}<a class="host" href="https://{h}" target="_blank" rel="noreferrer">{h}<ExternalLink size={12} /></a>{:else}<span class="mono">{h}</span>{/if}</div>
+                <div class="host-line">{#if linkable(h)}<a class="host" href="https://{h}" target="_blank" rel="noreferrer"><span class="truncate">{h}</span><ExternalLink size={12} /></a>{:else}<span class="mono truncate">{h}</span>{/if}</div>
               {/each}
-              {#if s.paths.length}<div class="muted mono small">{s.paths.join(' ')}</div>{/if}
+              {#if s.paths.length}<div class="muted mono small truncate" title={s.paths.join(' ')}>{s.paths.join(' ')}</div>{/if}
               <div class="badges">
                 {#if hasBadge(s, 'lan_only')}<span class="pill b-lan" title="Restricted to private LAN IPs"><Shield size={10} /> LAN only</span>{/if}
                 {#if hasBadge(s, 'auth')}<span class="pill b-auth" title="Protected with authentication"><KeyRound size={10} /> Auth</span>{/if}
@@ -313,23 +320,28 @@
                   <span class="pill mono" title={`${tr.requests} requests (${tr.errors_4xx} 4xx, ${tr.errors_5xx} 5xx) in recent logs`}><Activity size={10} /> {tr.requests}</span>
                   {#if tr.errors_5xx > 0}<span class="pill bad mono">{tr.errors_5xx} 5xx</span>{/if}
                 {/if}
-                <span class="muted small">{s.server}</span>
               </div>
             </td>
-            <td>
-              {#each s.handlers as h}
-                <div><span class="pill">{h.kind}</span> <span class="mono muted">{h.detail}</span></div>
-              {/each}
+            <td class="col-handlers">
+              <div class="h-wrap">
+                {#each s.handlers as h}
+                  {@const showDetail = h.detail && h.kind !== 'reverse_proxy'}
+                  <span class="h-item" title={h.detail ? `${h.kind}: ${h.detail}` : h.kind}>
+                    <span class="pill">{h.kind === 'reverse_proxy' ? 'proxy' : h.kind === 'static_response' ? 'response' : h.kind}</span>
+                    {#if showDetail}<span class="mono muted small h-det">{h.detail}</span>{/if}
+                  </span>
+                {/each}
+              </div>
             </td>
-            <td>
+            <td class="col-upstreams">
               {#each s.upstreams as u}
                 {@const hist = data.history?.[u.dial]}
                 {@const pts = hist ? sparkPoints(hist.buckets) : ''}
                 <div class="up-row">
-                  <div class="mono">
+                  <div class="mono up-line">
                     <span class="dot" class:up={u.reachable === true} class:down={u.reachable === false} class:checking={checking.has(u.dial)} title={checking.has(u.dial) ? 'Checking…' : ''}></span>
-                    {u.dial}
-                    {#if u.latency_ms != null}<span class="muted">{u.latency_ms}ms</span>{/if}
+                    <span class="truncate" title={u.dial}>{u.dial}</span>
+                    {#if u.latency_ms != null}<span class="muted small">{u.latency_ms}ms</span>{/if}
                     {#if u.fails}<span class="pill bad">{u.fails} fails</span>{/if}
                     {#if u.reachable === false && u.down_since}<span class="muted small">down {downFor(u.down_since)}</span>{/if}
                   </div>
@@ -343,7 +355,7 @@
                       </span>
                       <span class="muted small mono">{hist.uptime_pct}%</span>
                       {#if pts}
-                        <svg class="spark" width="52" height="14" viewBox="0 0 52 14" aria-hidden="true">
+                        <svg class="spark" width="44" height="14" viewBox="0 0 52 14" aria-hidden="true">
                           <polyline fill="none" stroke="var(--accent)" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round" points={pts} />
                         </svg>
                       {/if}
@@ -352,10 +364,10 @@
                 </div>
               {:else}<span class="muted">—</span>{/each}
             </td>
-            <td>
+            <td class="col-cert">
               {#if s.cert}
-                <span class="pill {certClass(s.cert.days_left)}"><Lock size={11} /> {s.cert.days_left}d left</span>
-                <div class="muted small" title={s.cert.sans.join(', ')}>{s.cert.issuer}</div>
+                <span class="pill {certClass(s.cert.days_left)}"><Lock size={11} /> {s.cert.days_left}d</span>
+                <div class="muted small truncate" title={`${s.cert.issuer} (${s.cert.sans.join(', ')})`}>{s.cert.issuer}</div>
               {:else}<span class="muted">—</span>{/if}
             </td>
             <td class="actions">
@@ -364,7 +376,7 @@
                   <button class="ghost small-btn icon-only" title={`View Caddy logs for ${s.hosts[0]}`} aria-label="Logs" onclick={() => onopenlogs(s.hosts[0])}><ScrollText size={13} /></button>
                 {/if}
                 <button class="ghost small-btn" disabled={!!s.remove_blocked || pending.has(siteKey(s))} title={s.remove_blocked ?? 'Edit the site block'} onclick={() => (editing = s)}><Pencil size={13} /> Edit</button>
-                <button class="ghost small-btn icon-only" disabled={!!s.remove_blocked || pending.has(siteKey(s)) || toggling === s.hosts[0]} title={s.remove_blocked ?? 'Disable (comment out) site'} aria-label="Disable" onclick={() => disableSite(s)}><PauseCircle size={13} /></button>
+                <button class="ghost small-btn icon-only" disabled={!!s.remove_blocked || pending.has(siteKey(s)) || toggling === s.hosts[0]} title={s.remove_blocked ?? 'Pause (comment out) site'} aria-label="Pause" onclick={() => disableSite(s)}><PauseCircle size={13} /></button>
                 <button class="danger small-btn icon-only" disabled={!!s.remove_blocked || pending.has(siteKey(s))} title={s.remove_blocked ?? 'Remove from the Caddyfile'} aria-label="Remove" onclick={() => (removing = s)}><Trash2 size={13} /></button>
               </div>
             </td>
@@ -418,9 +430,28 @@
     0%, 100% { opacity: .55; filter: blur(0) grayscale(.6); }
     50% { opacity: .3; filter: blur(1.5px) grayscale(1); }
   }
-  .actions { text-align: right; width: 1%; }
-  .acts { display: flex; gap: 6px; justify-content: flex-end; }
-  .icon-only { padding: 4px 7px; }
+  .actions { text-align: right; }
+  .acts { display: flex; gap: 4px; justify-content: flex-end; flex-wrap: nowrap; }
+  .icon-only { padding: 4px 6px; }
+  .sites-tbl { table-layout: fixed; width: 100%; }
+  .c-site { width: 26%; }
+  .c-handlers { width: 20%; }
+  .c-upstreams { width: 26%; }
+  .c-cert { width: 12%; }
+  .c-actions { width: 156px; }
+  .truncate { display: inline-block; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; vertical-align: bottom; }
+  .host-line { max-width: 100%; overflow: hidden; }
+  .h-wrap { display: flex; flex-wrap: wrap; gap: 4px; align-items: center; }
+  .h-item { display: inline-flex; align-items: center; gap: 4px; max-width: 100%; min-width: 0; }
+  .h-det { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 130px; }
+  .up-line { display: flex; align-items: center; gap: 4px; min-width: 0; flex-wrap: wrap; }
+  .col-cert { overflow: hidden; }
+  @media (max-width: 1120px) {
+    .c-handlers, .col-handlers { display: none; }
+    .c-site { width: 34%; }
+    .c-upstreams { width: 34%; }
+    .c-cert { width: 14%; }
+  }
   .meta { display: grid; grid-template-columns: 2fr 1fr; gap: 12px; margin-bottom: 18px; }
   @media (max-width: 900px) { .meta { grid-template-columns: 1fr; } }
   .eyebrow:not(:first-child) { margin-top: 18px; }
@@ -430,8 +461,8 @@
   .search :global(svg) { position: absolute; left: 11px; color: var(--faint); pointer-events: none; }
   .search input { padding-left: 34px; }
   .table { padding: 0; overflow-x: auto; }
-  .hosts { min-width: 220px; }
-  .host { display: inline-flex; align-items: center; gap: 5px; font-weight: 500; color: var(--text); }
+  .hosts { min-width: 0; }
+  .host { display: inline-flex; align-items: center; gap: 5px; font-weight: 500; color: var(--text); max-width: 100%; }
   .host :global(svg) { color: var(--faint); opacity: 0; transition: opacity .12s; }
   .host:hover :global(svg) { opacity: 1; }
   td > div { margin: 2px 0; }
